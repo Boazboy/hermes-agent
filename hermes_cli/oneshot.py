@@ -3,8 +3,9 @@
 Bypasses cli.py entirely.  No banner, no spinner, no session_id line,
 no stderr chatter.  Just the agent's final text to stdout.
 
-Toolsets = explicit --toolsets when provided, otherwise whatever the user has
-configured for "cli" in `hermes tools`.
+Toolsets = explicit --toolsets when provided, otherwise the default CLI
+resolver. Local loopback custom providers (Ollama/llama.cpp/vLLM/etc.) use the
+safe tool surface by default.
 Rules / memory / AGENTS.md / preloaded skills = same as a normal chat turn.
 Approvals = auto-bypassed (HERMES_YOLO_MODE=1 is set for the call).
 Working directory = the user's CWD (AGENTS.md etc. resolve from there as usual).
@@ -256,7 +257,6 @@ def _run_agent(
     from hermes_cli.config import load_config
     from hermes_cli.models import detect_provider_for_model
     from hermes_cli.runtime_provider import resolve_runtime_provider
-    from hermes_cli.tools_config import _get_platform_tools
     from run_agent import AIAgent
 
     cfg = load_config()
@@ -320,12 +320,15 @@ def _run_agent(
         explicit_base_url=explicit_base_url_from_alias,
     )
 
-    # Pull in explicit toolsets when provided; otherwise use whatever the user
-    # has enabled for "cli". sorted() gives stable ordering for config-derived
-    # sets; explicit values preserve user order.
+    # Pull in explicit toolsets when provided; otherwise use the default CLI
+    # toolset resolver. Loopback custom providers (Ollama/local
+    # OpenAI-compatible servers) implicitly use the safe tool surface; other
+    # providers, including OpenAI Codex, keep the user's normal CLI defaults.
     toolsets_list = _normalize_toolsets(toolsets)
     if toolsets_list is None and use_config_toolsets:
-        toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
+        from hermes_cli.tools_config import _get_default_cli_toolsets_for_runtime
+
+        toolsets_list = _get_default_cli_toolsets_for_runtime(cfg, runtime)
 
     session_db = _create_session_db_for_oneshot()
     # Read the effective fallback chain from profile config so oneshot workers

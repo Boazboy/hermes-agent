@@ -9926,20 +9926,41 @@ class GatewayRunner:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
 
-    def _format_session_info(self) -> str:
-        """Resolve current model config and return a formatted info block.
+    def _format_session_info(
+        self,
+        *,
+        include_header: bool = False,
+        profile_name: Optional[str] = None,
+        gateway_name: Optional[str] = None,
+        source: Optional[SessionSource] = None,
+        session_key: Optional[str] = None,
+    ) -> str:
+        """Resolve current runtime config and return a formatted status block.
 
-        Surfaces model, provider, context length, and endpoint so gateway
-        users can immediately see if context detection went wrong (e.g.
-        local models falling to the 128K default).
+        Surfaces profile, provider, active model, reasoning level, context
+        length, endpoint, and gateway so users can debug the *runtime* instead
+        of seeing only the Hermes configuration profile name.
+
+        When ``source`` or ``session_key`` is provided, honor session-scoped
+        ``/model`` and ``/reasoning`` overrides so `/profile` reports the same
+        effective runtime the next agent turn will use, rather than the global
+        config default.
         """
         from agent.model_metadata import get_model_context_length, DEFAULT_FALLBACK_CONTEXT
+
+        resolved_session_key = session_key
+        if not resolved_session_key and source is not None:
+            try:
+                resolved_session_key = self._session_key_for_source(source)
+            except Exception:
+                resolved_session_key = None
 
         model = _resolve_gateway_model()
         config_context_length = None
         provider = None
         base_url = None
         api_key = None
+        reasoning_level = None
         custom_provs = None
         data = None
 
@@ -9956,6 +9977,9 @@ class GatewayRunner:
                             pass
                     provider = model_cfg.get("provider") or None
                     base_url = model_cfg.get("base_url") or None
+                agent_cfg = data.get("agent", {})
+                if isinstance(agent_cfg, dict):
+                    reasoning_level = agent_cfg.get("reasoning_effort") or agent_cfg.get("reasoning") or None
                 try:
                     from hermes_cli.config import get_compatible_custom_providers
                     custom_provs = get_compatible_custom_providers(data)
@@ -9999,14 +10023,39 @@ class GatewayRunner:
             except Exception:
                 pass
 
-        # Resolve runtime credentials for probing
+        # Resolve runtime credentials for probing. If this status request is
+        # tied to a gateway session, prefer the same session override that the
+        # conversation path uses after `/model <name>`.
         try:
+            if resolved_session_key:
+                override = (getattr(self, "_session_model_overrides", {}) or {}).get(resolved_session_key)
+                if override:
+                    model = override.get("model") or model
+                    provider = override.get("provider") or provider
+                    base_url = override.get("base_url") or base_url
+                    api_key = override.get("api_key") or api_key
+
             runtime = _resolve_runtime_agent_kwargs()
             provider = provider or runtime.get("provider")
             base_url = base_url or runtime.get("base_url")
-            api_key = runtime.get("api_key")
+            api_key = api_key or runtime.get("api_key")
         except Exception:
             pass
+
+        # Reasoning has the same session-scoped override semantics as model
+        # switching. Show the effective value when a session is known.
+        if resolved_session_key:
+            try:
+                resolved_reasoning = self._resolve_session_reasoning_config(session_key=resolved_session_key)
+                if isinstance(resolved_reasoning, dict):
+                    reasoning_level = (
+                        resolved_reasoning.get("effort")
+                        or resolved_reasoning.get("reasoning_effort")
+                        or resolved_reasoning.get("reasoning")
+                        or reasoning_level
+                    )
+            except Exception:
+                pass
 
         context_length = get_model_context_length(
             model,
@@ -10025,23 +10074,59 @@ class GatewayRunner:
         else:
             ctx_source = "detected"
 
-        # Format context length for display
-        if context_length >= 1_000_000:
-            ctx_display = f"{context_length / 1_000_000:.1f}M"
-        elif context_length >= 1_000:
-            ctx_display = f"{context_length // 1_000}K"
-        else:
-            ctx_display = str(context_length)
+        # Format context length for display. Keep the exact value first for
+        # debugging, with source hint after it.
+        ctx_display = str(context_length) if context_length else "Dynamic"
 
-        lines = [
-            f"◆ Model: `{model}`",
-            f"◆ Provider: {provider or 'openrouter'}",
-            f"◆ Context: {ctx_display} tokens ({ctx_source})",
-        ]
+        def _is_local_ollama(url: Optional[str]) -> bool:
+            return bool(url) and any(host in url for host in ("localhost:11434", "127.0.0.1:11434", "0.0.0.0:11434"))
 
-        # Show endpoint for local/custom setups
-        if base_url and ("localhost" in base_url or "127.0.0.1" in base_url or "0.0.0.0" in base_url):
-            lines.append(f"◆ Endpoint: {base_url}")
+        def _provider_display(raw_provider: Optional[str], url: Optional[str]) -> str:
+            raw = (raw_provider or "openrouter").strip()
+            if _is_local_ollama(url):
+                return "Ollama"
+            lowered = raw.lower()
+            if lowered == "custom" and url:
+                return "Custom endpoint"
+            if lowered == "openai-codex":
+                return "OpenAI Codex"
+            return raw.replace("-", " ").title() if raw else "Unknown"
+
+        def _model_display(raw_model: str) -> str:
+            aliases = {
+                "gpt-oss:20b": "GPT-OSS 20B",
+                "mistral-small3.1:latest-v2": "Mistral Small 3.1",
+            }
+            return aliases.get(raw_model, raw_model)
+
+        lines = []
+        if include_header:
+            lines.append("**Hermes Runtime Status**")
+            lines.append("")
+        if profile_name:
+            lines.extend(["**Hermes Profile:**", f"  {profile_name.title()}", ""])
+        lines.extend([
+            "**Provider:**",
+            f"  {_provider_display(provider, base_url)}",
+            "",
+            "**Active Model:**",
+            f"  {_model_display(model)}",
+        ])
+        if _model_display(model) != model:
+            lines.append(f"  (`{model}`)")
+        lines.extend([
+            "",
+            "**Reasoning:**",
+            f"  {(str(reasoning_level).title() if reasoning_level else 'Default')}",
+            "",
+            "**Context:**",
+            f"  {ctx_display} ({ctx_source})",
+        ])
+
+        if base_url:
+            lines.extend(["", "**Endpoint:**", f"  {base_url}"])
+        if gateway_name:
+            lines.extend(["", "**Gateway:**", f"  {gateway_name.title()}"])
 
         return "\n".join(lines)
 
@@ -10213,19 +10298,22 @@ class GatewayRunner:
         return EphemeralReply(f"{header}{_tip_line}")
 
     async def _handle_profile_command(self, event: MessageEvent) -> str:
-        """Handle /profile — show active profile name and home directory."""
-        from hermes_constants import display_hermes_home
+        """Handle /profile — show profile plus active runtime status."""
         from hermes_cli.profiles import get_active_profile_name
 
-        display = display_hermes_home()
         profile_name = get_active_profile_name()
+        gateway_name = None
+        try:
+            gateway_name = event.source.platform.value if event.source and event.source.platform else None
+        except Exception:
+            gateway_name = None
 
-        lines = [
-            t("gateway.profile.header", profile=profile_name),
-            t("gateway.profile.home", home=display),
-        ]
-
-        return "\n".join(lines)
+        return self._format_session_info(
+            include_header=True,
+            profile_name=profile_name,
+            gateway_name=gateway_name,
+            source=event.source,
+        )
 
 
     def _check_slash_access(
@@ -12618,8 +12706,12 @@ class GatewayRunner:
 
             platform_key = _platform_config_key(source.platform)
 
-            from hermes_cli.tools_config import _get_platform_tools
-            enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+            from hermes_cli.tools_config import _get_default_toolsets_for_runtime
+            enabled_toolsets = _get_default_toolsets_for_runtime(
+                user_config,
+                platform_key,
+                runtime_kwargs,
+            )
             agent_cfg = user_config.get("agent") or {}
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
 
@@ -16989,8 +17081,6 @@ class GatewayRunner:
         user_config = _load_gateway_config()
         platform_key = _platform_config_key(source.platform)
 
-        from hermes_cli.tools_config import _get_platform_tools
-        enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
         agent_cfg_local = user_config.get("agent") or {}
         disabled_toolsets = agent_cfg_local.get("disabled_toolsets") or None
 
@@ -17715,6 +17805,12 @@ class GatewayRunner:
                 logger.debug(
                     "run_agent resolved: model=%s provider=%s session=%s",
                     model, runtime_kwargs.get("provider"), session_key or "",
+                )
+                from hermes_cli.tools_config import _get_default_toolsets_for_runtime
+                enabled_toolsets = _get_default_toolsets_for_runtime(
+                    user_config,
+                    platform_key,
+                    runtime_kwargs,
                 )
             except Exception as exc:
                 return {

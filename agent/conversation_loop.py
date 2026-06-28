@@ -1665,12 +1665,14 @@ def run_conversation(
                     # retries are pointless.  Detect this early and give a
                     # targeted error instead of wasting 3 API calls.
                     # A response is "thinking exhausted" only when the model
-                    # actually produced reasoning blocks but no visible text after
-                    # them.  Models that do not use <think> tags (e.g. GLM-4.7 on
-                    # NVIDIA Build, minimax) may return content=None or an empty
-                    # string for unrelated reasons — treat those as normal
-                    # truncations that deserve continuation retries, not as
-                    # thinking-budget exhaustion.
+                    # actually produced reasoning but no visible text after it.
+                    # Ollama's OpenAI-compatible endpoint can expose reasoning
+                    # in a structured `message.reasoning` field (not in
+                    # content). The old detector only looked for inline
+                    # <think> tags, so models like GPT-OSS/Apriel that spent the
+                    # whole output budget in structured reasoning were wrongly
+                    # treated as ordinary text truncation and retried three
+                    # times, surfacing "Response remained truncated...".
                     _has_think_tags = bool(
                         _trunc_content and re.search(
                             r'<(?:think|thinking|reasoning|REASONING_SCRATCHPAD)[^>]*>',
@@ -1678,13 +1680,20 @@ def run_conversation(
                             re.IGNORECASE,
                         )
                     )
+                    _structured_reasoning = ""
+                    try:
+                        _structured_reasoning = agent._extract_reasoning(_trunc_msg) or ""
+                    except Exception:
+                        _structured_reasoning = ""
+                    _has_reasoning = _has_think_tags or bool(_structured_reasoning.strip())
+                    _has_visible_text = bool(
+                        _trunc_content is not None
+                        and agent._has_content_after_think_block(_trunc_content)
+                    )
                     _thinking_exhausted = (
                         not _trunc_has_tool_calls
-                        and _has_think_tags
-                        and (
-                            (_trunc_content is not None and not agent._has_content_after_think_block(_trunc_content))
-                            or _trunc_content is None
-                        )
+                        and _has_reasoning
+                        and not _has_visible_text
                     )
 
                     if _thinking_exhausted:
@@ -1736,6 +1745,21 @@ def run_conversation(
                                 _dropped_tools = getattr(
                                     response, "_dropped_tool_names", None
                                 )
+
+                                # Text continuations need a larger output budget
+                                # too. Without this, Ollama/thinking models can
+                                # hit the same max_tokens/num_predict cap on each
+                                # continuation and end with "Response remained
+                                # truncated after 3 continuation attempts" even
+                                # for ordinary answers. Mirror the tool-call
+                                # boost below, capped to a conservative 32k.
+                                _txt_boost_base = agent.max_tokens if agent.max_tokens else 4096
+                                _txt_boost = _txt_boost_base * (length_continue_retries + 1)
+                                _txt_requested_cap = agent._requested_output_cap_from_api_kwargs(api_kwargs)
+                                if _txt_requested_cap is not None:
+                                    _txt_boost = max(_txt_boost, _txt_requested_cap)
+                                _txt_boost_cap = max(32768, _txt_requested_cap or 0)
+                                agent._ephemeral_max_output_tokens = min(_txt_boost, _txt_boost_cap)
 
                                 if _is_partial_stream_stub and _dropped_tools:
                                     _tool_list = ", ".join(_dropped_tools[:3])

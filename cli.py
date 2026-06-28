@@ -6465,16 +6465,58 @@ class HermesCLI:
         print()
     
     def _handle_profile_command(self):
-        """Display active profile name and home directory."""
+        """Display active profile plus current runtime status."""
         from hermes_constants import display_hermes_home
         from hermes_cli.profiles import get_active_profile_name
+        from agent.model_metadata import get_model_context_length
 
         display = display_hermes_home()
         profile_name = get_active_profile_name()
+        base_url = getattr(self, "base_url", None)
+        provider = getattr(self, "provider", None) or "openrouter"
+        model = getattr(self, "model", None) or "unknown"
+        reasoning = CLI_CONFIG.get("agent", {}).get("reasoning_effort") or "default"
+        context_length = get_model_context_length(
+            model,
+            base_url=base_url or "",
+            api_key=getattr(self, "api_key", None) or "",
+            provider=provider or "",
+        )
+
+        is_ollama = bool(base_url) and any(host in base_url for host in ("localhost:11434", "127.0.0.1:11434", "0.0.0.0:11434"))
+        provider_display = "Ollama" if is_ollama else ("OpenAI Codex" if provider == "openai-codex" else provider.replace("-", " ").title())
+        model_aliases = {
+            "gpt-oss:20b": "GPT-OSS 20B",
+            "mistral-small3.1:latest-v2": "Mistral Small 3.1",
+        }
+        model_display = model_aliases.get(model, model)
 
         print()
-        print(f"  Profile: {profile_name}")
-        print(f"  Home:    {display}")
+        print("Hermes Runtime Status")
+        print()
+        print("Hermes Profile:")
+        print(f"  {profile_name.title()}")
+        print()
+        print("Provider:")
+        print(f"  {provider_display}")
+        print()
+        print("Active Model:")
+        print(f"  {model_display}")
+        if model_display != model:
+            print(f"  ({model})")
+        print()
+        print("Reasoning:")
+        print(f"  {str(reasoning).title()}")
+        print()
+        print("Context:")
+        print(f"  {context_length}")
+        if base_url:
+            print()
+            print("Endpoint:")
+            print(f"  {base_url}")
+        print()
+        print("Home:")
+        print(f"  {display}")
         print()
 
     def show_config(self):
@@ -15719,9 +15761,34 @@ def main(
                 else:
                     toolsets_list.append(str(t))
     else:
-        # Use the shared resolver so MCP servers are included at runtime
-        from hermes_cli.tools_config import _get_platform_tools
-        toolsets_list = sorted(_get_platform_tools(CLI_CONFIG, "cli"))
+        # Use the shared resolver so MCP servers are included at runtime.
+        # For loopback custom providers (Ollama/local OpenAI-compatible
+        # servers), default to the safe tool surface unless --toolsets was
+        # explicit.  Keep OpenAI Codex and other providers on the normal CLI
+        # platform defaults.
+        from hermes_cli.tools_config import (
+            _get_default_cli_toolsets_for_runtime,
+            _get_platform_tools,
+        )
+        _runtime_for_toolsets = None
+        try:
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+
+            _runtime_for_toolsets = resolve_runtime_provider(
+                requested=provider,
+                explicit_api_key=api_key,
+                explicit_base_url=base_url,
+                target_model=model,
+            )
+        except Exception:
+            _runtime_for_toolsets = None
+        if _runtime_for_toolsets is not None:
+            toolsets_list = _get_default_cli_toolsets_for_runtime(
+                CLI_CONFIG,
+                _runtime_for_toolsets,
+            )
+        else:
+            toolsets_list = sorted(_get_platform_tools(CLI_CONFIG, "cli"))
     
     parsed_skills = _parse_skills_argument(skills)
 

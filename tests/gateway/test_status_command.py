@@ -566,8 +566,12 @@ async def test_profile_command_reports_custom_root_profile(monkeypatch, tmp_path
 
     result = await runner._handle_profile_command(_make_event("/profile"))
 
-    assert "**Profile:** `coder`" in result
-    assert f"**Home:** `{profile_home}`" in result
+    assert "**Hermes Runtime Status**" in result
+    assert "**Hermes Profile:**" in result
+    assert "  Coder" in result
+    assert "**Active Model:**" in result
+    assert "**Gateway:**" in result
+    assert "  Telegram" in result
 
 
 @pytest.mark.asyncio

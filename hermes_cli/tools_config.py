@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 
 from hermes_cli.config import (
@@ -1467,6 +1467,56 @@ def _get_platform_tools(
         enabled_toolsets -= disabled_set
 
     return enabled_toolsets
+
+
+def _runtime_uses_loopback_custom_provider(runtime: Optional[Dict[str, Any]]) -> bool:
+    """Return True for local OpenAI-compatible custom runtimes.
+
+    Small local models can fail or loop when Hermes exposes the full CLI
+    tool surface by default. Treat loopback custom providers (Ollama,
+    llama.cpp, vLLM, LM Studio-style endpoints) like an implicit
+    ``--toolsets safe`` unless the user explicitly passes ``--toolsets``.
+    Remote custom providers keep the normal platform default.
+    """
+    if not isinstance(runtime, dict):
+        return False
+    if str(runtime.get("provider") or "").strip().lower() != "custom":
+        return False
+    host = base_url_hostname(str(runtime.get("base_url") or ""))
+    host = host.lower().rstrip(".")
+    return host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def _get_default_toolsets_for_runtime(
+    config: dict,
+    platform: str,
+    runtime: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Resolve default platform toolsets, with local custom runtimes kept safe.
+
+    Use this when no explicit toolset list was supplied for the current run.
+    Loopback OpenAI-compatible custom providers (Ollama, llama.cpp, vLLM,
+    LM Studio-style endpoints) default to the minimal ``safe`` toolset because
+    many local models fail or loop on Hermes' normal full platform tool surface.
+    Cloud providers, remote custom providers, and user-saved platform tool
+    configuration keep their regular defaults.
+    """
+    if _runtime_uses_loopback_custom_provider(runtime):
+        return ["safe"]
+    return sorted(_get_platform_tools(config, platform))
+
+
+def _get_default_cli_toolsets_for_runtime(
+    config: dict,
+    runtime: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Resolve default CLI toolsets, with local custom runtimes kept safe.
+
+    This is only used when the user did not pass ``--toolsets``. Explicit
+    toolset choices remain authoritative, and non-custom providers such as
+    OpenAI Codex continue to use the regular ``cli`` platform configuration.
+    """
+    return _get_default_toolsets_for_runtime(config, "cli", runtime)
 
 
 def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: Set[str]):

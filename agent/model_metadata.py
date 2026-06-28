@@ -1004,6 +1004,169 @@ def _model_id_matches(candidate_id: str, lookup_model: str) -> bool:
     return False
 
 
+def _ollama_server_root(base_url: str) -> str:
+    """Return the native Ollama server root for an OpenAI-compatible base URL."""
+    server_url = (base_url or "").rstrip("/")
+    if server_url.endswith("/v1"):
+        server_url = server_url[:-3]
+    return server_url
+
+
+def _ollama_managed_model_name(model: str, managed_suffix: str = "-v2") -> str:
+    """Return the managed Ollama tag for ``model`` while preserving model:tag names.
+
+    ``local:qwen2.5:7b`` -> ``qwen2.5:7b-v2``
+    ``llama3.1`` -> ``llama3.1-v2``
+    """
+    bare_model = _strip_provider_prefix(model).strip()
+    suffix = managed_suffix or "-v2"
+    if bare_model.endswith(suffix):
+        return bare_model
+    return f"{bare_model}{suffix}"
+
+
+def _ollama_modelfile_for_context(base_model: str, repair_context: int) -> str:
+    return f"FROM {base_model}\nPARAMETER num_ctx {int(repair_context)}\n"
+
+
+def _ollama_repair_context_for_original(
+    original_context: int,
+    *,
+    minimum_context: int = MINIMUM_CONTEXT_LENGTH,
+    maximum_context: int = 131_072,
+    multipliers: tuple[float, ...] = (3.0, 2.5, 2.0),
+) -> Optional[int]:
+    """Choose a proportional managed ``num_ctx`` inside Hermes' repair window.
+
+    Prefer the first multiplier that places the repaired context between
+    ``minimum_context`` and ``maximum_context``.  If none fit, clamp the
+    preferred multiplier's result into that window so the compatibility tag is
+    derived from the original model instead of always being hard-coded to the
+    maximum.
+    """
+    try:
+        original = int(original_context)
+        minimum = int(minimum_context)
+        maximum = int(maximum_context)
+    except (TypeError, ValueError):
+        return None
+    if original <= 0 or minimum <= 0 or maximum < minimum:
+        return None
+
+    valid_multipliers: list[float] = []
+    for multiplier in multipliers or (3.0, 2.5, 2.0):
+        try:
+            parsed = float(multiplier)
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0:
+            valid_multipliers.append(parsed)
+    if not valid_multipliers:
+        valid_multipliers = [3.0, 2.5, 2.0]
+
+    for multiplier in valid_multipliers:
+        candidate = int(round(original * multiplier))
+        if minimum <= candidate <= maximum:
+            return candidate
+
+    preferred = int(round(original * valid_multipliers[0]))
+    return min(maximum, max(minimum, preferred))
+
+
+def ensure_ollama_compatible_model(
+    model: str,
+    base_url: str,
+    api_key: str = "",
+    *,
+    minimum_context: int = MINIMUM_CONTEXT_LENGTH,
+    repair_context: int = 131_072,
+    repair_multipliers: tuple[float, ...] = (3.0, 2.5, 2.0),
+    managed_suffix: str = "-v2",
+    preserve_original: bool = True,
+    auto_manage_models: bool = True,
+) -> tuple[str, Optional[int], bool]:
+    """Ensure a local Ollama model satisfies Hermes' context policy.
+
+    Returns ``(model_to_use, effective_context, managed)``.  When the selected
+    model already reports at least ``minimum_context`` effective context, the
+    original model is returned unchanged.  When it reports less and auto
+    management is enabled, a managed Ollama tag is created/refreshed with a
+    proportional ``PARAMETER num_ctx`` chosen from ``repair_multipliers`` and
+    clamped to ``minimum_context``..``repair_context`` before verification.
+
+    This intentionally does not edit Hermes config: config declares policy,
+    this compatibility layer satisfies it at runtime.
+    """
+    if not auto_manage_models or not model or not base_url:
+        return model, None, False
+
+    try:
+        minimum_context = int(minimum_context)
+        repair_context = int(repair_context)
+    except (TypeError, ValueError):
+        return model, None, False
+    if minimum_context <= 0 or repair_context <= 0 or repair_context < minimum_context:
+        return model, None, False
+
+    try:
+        if detect_local_server_type(base_url, api_key=api_key) != "ollama":
+            return model, None, False
+    except Exception:
+        return model, None, False
+
+    current_ctx = query_ollama_num_ctx(model, base_url, api_key=api_key)
+    if current_ctx and current_ctx >= minimum_context:
+        return model, current_ctx, False
+    if not current_ctx:
+        return model, current_ctx, False
+
+    import httpx
+
+    target_context = _ollama_repair_context_for_original(
+        current_ctx,
+        minimum_context=minimum_context,
+        maximum_context=repair_context,
+        multipliers=repair_multipliers,
+    )
+    if target_context is None:
+        return model, current_ctx, False
+
+    base_model = _strip_provider_prefix(model).strip()
+    managed_model = base_model if (not preserve_original or base_model.endswith(managed_suffix or "-v2")) else _ollama_managed_model_name(base_model, managed_suffix)
+    server_url = _ollama_server_root(base_url)
+    headers = _auth_headers(api_key)
+    modelfile = _ollama_modelfile_for_context(base_model, target_context)
+
+    try:
+        with httpx.Client(timeout=120.0, headers=headers) as client:
+            resp = client.post(
+                f"{server_url}/api/create",
+                json={"name": managed_model, "modelfile": modelfile, "stream": False},
+            )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Ollama compatibility manager failed to create %s from %s: HTTP %s %s",
+                    managed_model, base_model, resp.status_code, getattr(resp, "text", "")[:200],
+                )
+                return model, current_ctx, False
+    except Exception as exc:
+        logger.warning(
+            "Ollama compatibility manager failed to create %s from %s: %s",
+            managed_model, base_model, exc,
+        )
+        return model, current_ctx, False
+
+    verified_ctx = query_ollama_num_ctx(managed_model, base_url, api_key=api_key)
+    if verified_ctx and verified_ctx >= minimum_context:
+        return managed_model, verified_ctx, True
+
+    logger.warning(
+        "Ollama compatibility manager created %s but verification reported %s tokens; keeping %s (%s tokens)",
+        managed_model, verified_ctx, model, current_ctx,
+    )
+    return model, current_ctx, False
+
+
 def query_ollama_num_ctx(model: str, base_url: str, api_key: str = "") -> Optional[int]:
     """Query an Ollama server for the model's context length.
 

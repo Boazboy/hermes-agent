@@ -35,6 +35,7 @@ from agent.iteration_budget import IterationBudget
 from agent.memory_manager import StreamingContextScrubber
 from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH,
+    ensure_ollama_compatible_model,
     fetch_model_metadata,
     is_local_endpoint,
     query_ollama_num_ctx,
@@ -1387,6 +1388,70 @@ def init_agent(
     # AFTER the custom_providers branch so per-model overrides aren't lost.
     agent._config_context_length = _config_context_length
 
+    # Local Ollama compatibility layer: config declares policy, this layer
+    # satisfies it by using a managed tag when the selected model's effective
+    # num_ctx is below the Hermes minimum.  No config.yaml rewrite is needed.
+    _minimum_context = MINIMUM_CONTEXT_LENGTH
+    _compat_cfg = _agent_cfg.get("compatibility", {}) if isinstance(_agent_cfg, dict) else {}
+    if isinstance(_model_cfg, dict):
+        _raw_minimum_context = _model_cfg.get("minimum_context")
+    else:
+        _raw_minimum_context = None
+    if _raw_minimum_context is not None:
+        try:
+            _minimum_context = int(_raw_minimum_context)
+        except (TypeError, ValueError):
+            _minimum_context = MINIMUM_CONTEXT_LENGTH
+    if isinstance(_compat_cfg, dict):
+        _compat_enabled = str(_compat_cfg.get("auto_manage_models", True)).lower() in {"true", "1", "yes"}
+        _compat_suffix = str(_compat_cfg.get("managed_suffix", "-v2") or "-v2")
+        _compat_preserve = str(_compat_cfg.get("preserve_original", True)).lower() in {"true", "1", "yes"}
+        try:
+            _compat_repair_context = int(_compat_cfg.get("repair_context", 131_072))
+        except (TypeError, ValueError):
+            _compat_repair_context = 131_072
+        _raw_multipliers = _compat_cfg.get("repair_multipliers", (3.0, 2.5, 2.0))
+        if isinstance(_raw_multipliers, str):
+            _raw_multipliers = [part.strip() for part in _raw_multipliers.split(",")]
+        try:
+            _compat_repair_multipliers = tuple(float(part) for part in _raw_multipliers)
+        except (TypeError, ValueError):
+            _compat_repair_multipliers = (3.0, 2.5, 2.0)
+    else:
+        _compat_enabled = True
+        _compat_suffix = "-v2"
+        _compat_preserve = True
+        _compat_repair_context = 131_072
+        _compat_repair_multipliers = (3.0, 2.5, 2.0)
+    if agent.base_url and is_local_endpoint(agent.base_url):
+        try:
+            _key_for_ollama_compat = agent.api_key if isinstance(agent.api_key, str) else ""
+            _managed_model, _managed_ctx, _was_managed = ensure_ollama_compatible_model(
+                agent.model,
+                agent.base_url,
+                api_key=_key_for_ollama_compat or "",
+                minimum_context=_minimum_context,
+                repair_context=_compat_repair_context,
+                repair_multipliers=_compat_repair_multipliers,
+                managed_suffix=_compat_suffix,
+                preserve_original=_compat_preserve,
+                auto_manage_models=_compat_enabled,
+            )
+            if _was_managed and _managed_model != agent.model:
+                _ra().logger.info(
+                    "Ollama compatibility manager: using %s (%s tokens) instead of %s",
+                    _managed_model, _managed_ctx, agent.model,
+                )
+                if not agent.quiet_mode:
+                    print(
+                        f"🧩 Ollama compatibility: using managed model {_managed_model} "
+                        f"({_managed_ctx:,} context) instead of {agent.model}",
+                        file=sys.stderr,
+                    )
+                agent.model = _managed_model
+        except Exception as _compat_exc:
+            _ra().logger.debug("Ollama compatibility manager skipped: %s", _compat_exc)
+
     agent._ensure_lmstudio_runtime_loaded(_config_context_length)
 
 
@@ -1472,12 +1537,12 @@ def init_agent(
     # Reject models whose context window is below the minimum required
     # for reliable tool-calling workflows (64K tokens).
     _ctx = getattr(agent.context_compressor, "context_length", 0)
-    if _ctx and _ctx < MINIMUM_CONTEXT_LENGTH:
+    if _ctx and _ctx < _minimum_context:
         raise ValueError(
             f"Model {agent.model} has a context window of {_ctx:,} tokens, "
-            f"which is below the minimum {MINIMUM_CONTEXT_LENGTH:,} required "
+            f"which is below the minimum {_minimum_context:,} required "
             f"by Hermes Agent.  Choose a model with at least "
-            f"{MINIMUM_CONTEXT_LENGTH // 1000}K context, or set "
+            f"{_minimum_context // 1000}K context, or set "
             f"model.context_length in config.yaml to override."
         )
 

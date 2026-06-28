@@ -1370,6 +1370,72 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     if not api_mode:
         api_mode = determine_api_mode(new_provider, base_url)
 
+    # Local Ollama compatibility layer for mid-session /model switches.
+    # The config declares policy; this rewrites only the runtime model name
+    # to a verified managed tag when the selected Ollama tag is too small.
+    try:
+        from agent.model_metadata import (
+            MINIMUM_CONTEXT_LENGTH,
+            ensure_ollama_compatible_model,
+            is_local_endpoint,
+        )
+        from hermes_cli.config import load_config
+
+        _compat_cfg_all = load_config()
+        _model_cfg = _compat_cfg_all.get("model", {}) if isinstance(_compat_cfg_all, dict) else {}
+        _compat_cfg = _compat_cfg_all.get("compatibility", {}) if isinstance(_compat_cfg_all, dict) else {}
+        _minimum_context = MINIMUM_CONTEXT_LENGTH
+        if isinstance(_model_cfg, dict):
+            _raw_min_ctx = _model_cfg.get("minimum_context")
+            if _raw_min_ctx is not None:
+                try:
+                    _minimum_context = int(_raw_min_ctx)
+                except (TypeError, ValueError):
+                    _minimum_context = MINIMUM_CONTEXT_LENGTH
+        if isinstance(_compat_cfg, dict):
+            _compat_enabled = str(_compat_cfg.get("auto_manage_models", True)).lower() in {"true", "1", "yes"}
+            _compat_suffix = str(_compat_cfg.get("managed_suffix", "-v2") or "-v2")
+            _compat_preserve = str(_compat_cfg.get("preserve_original", True)).lower() in {"true", "1", "yes"}
+            try:
+                _repair_context = int(_compat_cfg.get("repair_context", 131_072))
+            except (TypeError, ValueError):
+                _repair_context = 131_072
+            _raw_multipliers = _compat_cfg.get("repair_multipliers", (3.0, 2.5, 2.0))
+            if isinstance(_raw_multipliers, str):
+                _raw_multipliers = [part.strip() for part in _raw_multipliers.split(",")]
+            try:
+                _repair_multipliers = tuple(float(part) for part in _raw_multipliers)
+            except (TypeError, ValueError):
+                _repair_multipliers = (3.0, 2.5, 2.0)
+        else:
+            _compat_enabled = True
+            _compat_suffix = "-v2"
+            _compat_preserve = True
+            _repair_context = 131_072
+            _repair_multipliers = (3.0, 2.5, 2.0)
+        _effective_base_for_compat = base_url or getattr(agent, "base_url", "")
+        _effective_key_for_compat = api_key or (agent.api_key if isinstance(getattr(agent, "api_key", ""), str) else "")
+        if _effective_base_for_compat and is_local_endpoint(_effective_base_for_compat):
+            _managed_model, _managed_ctx, _was_managed = ensure_ollama_compatible_model(
+                new_model,
+                _effective_base_for_compat,
+                api_key=_effective_key_for_compat or "",
+                minimum_context=_minimum_context,
+                repair_context=_repair_context,
+                repair_multipliers=_repair_multipliers,
+                managed_suffix=_compat_suffix,
+                preserve_original=_compat_preserve,
+                auto_manage_models=_compat_enabled,
+            )
+            if _was_managed and _managed_model != new_model:
+                logger.info(
+                    "Ollama compatibility manager: switching to %s (%s tokens) instead of %s",
+                    _managed_model, _managed_ctx, new_model,
+                )
+                new_model = _managed_model
+    except Exception as _compat_exc:
+        logger.debug("Ollama compatibility manager skipped during switch_model: %s", _compat_exc)
+
     # Defense-in-depth: ensure OpenCode base_url doesn't carry a trailing
     # /v1 into the anthropic_messages client, which would cause the SDK to
     # hit /v1/v1/messages.  `model_switch.switch_model()` already strips
@@ -1524,6 +1590,8 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     agent._ensure_lmstudio_runtime_loaded()
 
     # ── Update context compressor ──
+    new_context_length = None
+    _ctx_api_key = agent.api_key if isinstance(agent.api_key, str) else ""
     if hasattr(agent, "context_compressor") and agent.context_compressor:
         from agent.model_metadata import get_model_context_length
         # Re-read custom_providers from live config so per-model
@@ -1541,7 +1609,6 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         # string for its live-probe paths; for Foundry the context
         # length normally resolves via config or static catalogs and
         # never hits a probe, but coerce to empty string defensively.
-        _ctx_api_key = agent.api_key if isinstance(agent.api_key, str) else ""
         new_context_length = get_model_context_length(
             agent.model,
             base_url=agent.base_url,
@@ -1558,6 +1625,30 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
             provider=agent.provider,
             api_mode=agent.api_mode,
         )
+
+    # ── Refresh Ollama runtime context ──
+    # ``_ollama_num_ctx`` is injected into every Ollama chat request.  It is
+    # model-specific, so a hot /model switch must not inherit the previous
+    # local model's value.  Clear it for non-local providers and re-detect it
+    # for local Ollama endpoints, then cap to the freshly resolved effective
+    # context window when one is known.
+    try:
+        from agent.model_metadata import is_local_endpoint, query_ollama_num_ctx
+        if getattr(agent, "base_url", "") and is_local_endpoint(agent.base_url):
+            detected_ollama_ctx = query_ollama_num_ctx(
+                agent.model,
+                agent.base_url,
+                api_key=_ctx_api_key or "",
+            )
+            agent._ollama_num_ctx = detected_ollama_ctx if detected_ollama_ctx and detected_ollama_ctx > 0 else None
+            effective_ctx = new_context_length or getattr(getattr(agent, "context_compressor", None), "context_length", None)
+            if agent._ollama_num_ctx and effective_ctx and agent._ollama_num_ctx > effective_ctx:
+                agent._ollama_num_ctx = int(effective_ctx)
+        else:
+            agent._ollama_num_ctx = None
+    except Exception as _ollama_ctx_exc:
+        logger.debug("Ollama num_ctx refresh skipped during switch_model: %s", _ollama_ctx_exc)
+        agent._ollama_num_ctx = None
 
     # ── Invalidate cached system prompt so it rebuilds next turn ──
     agent._cached_system_prompt = None

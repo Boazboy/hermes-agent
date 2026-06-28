@@ -8,7 +8,11 @@ Covers:
 from unittest.mock import patch, MagicMock
 
 
-from agent.model_metadata import query_ollama_num_ctx
+from agent.model_metadata import (
+    _ollama_repair_context_for_original,
+    ensure_ollama_compatible_model,
+    query_ollama_num_ctx,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -132,3 +136,78 @@ class TestQueryOllamaNumCtx:
                 result = query_ollama_num_ctx("model", "http://localhost:11434")
 
         assert result is None
+
+
+class TestOllamaCompatibilityManager:
+    """Test managed tag creation for Ollama models below Hermes policy."""
+
+    def test_repair_context_uses_first_multiplier_inside_window(self):
+        assert _ollama_repair_context_for_original(24_000, minimum_context=65_536, maximum_context=131_072) == 72_000
+        assert _ollama_repair_context_for_original(40_000, minimum_context=65_536, maximum_context=131_072) == 120_000
+        assert _ollama_repair_context_for_original(50_000, minimum_context=65_536, maximum_context=131_072) == 125_000
+        assert _ollama_repair_context_for_original(60_000, minimum_context=65_536, maximum_context=131_072) == 120_000
+
+    def test_repair_context_clamps_when_no_multiplier_fits(self):
+        assert _ollama_repair_context_for_original(15_000, minimum_context=65_536, maximum_context=131_072) == 65_536
+        assert _ollama_repair_context_for_original(70_000, minimum_context=65_536, maximum_context=131_072) == 131_072
+
+    def test_uses_original_when_context_meets_policy(self):
+        with patch("agent.model_metadata.detect_local_server_type", return_value="ollama"), \
+             patch("agent.model_metadata.query_ollama_num_ctx", return_value=65536):
+            model, ctx, managed = ensure_ollama_compatible_model(
+                "llama3.1:8b", "http://localhost:11434/v1", minimum_context=65536
+            )
+
+        assert model == "llama3.1:8b"
+        assert ctx == 65536
+        assert managed is False
+
+    def test_creates_verified_managed_tag_when_context_is_too_small(self):
+        mock_resp = MagicMock(status_code=200)
+        mock_client = MagicMock()
+        mock_client.post.return_value = mock_resp
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=mock_client)
+        mock_ctx.__exit__ = MagicMock(return_value=False)
+
+        with patch("agent.model_metadata.detect_local_server_type", return_value="ollama"), \
+             patch("agent.model_metadata.query_ollama_num_ctx", side_effect=[32768, 98304]):
+            import httpx
+            with patch.object(httpx, "Client", return_value=mock_ctx):
+                model, ctx, managed = ensure_ollama_compatible_model(
+                    "local:qwen2.5:7b",
+                    "http://localhost:11434/v1",
+                    minimum_context=65536,
+                    repair_context=131072,
+                )
+
+        assert model == "qwen2.5:7b-v2"
+        assert ctx == 98304
+        assert managed is True
+        create_call = mock_client.post.call_args
+        assert create_call[0][0] == "http://localhost:11434/api/create"
+        assert create_call[1]["json"] == {
+            "name": "qwen2.5:7b-v2",
+            "modelfile": "FROM qwen2.5:7b\nPARAMETER num_ctx 98304\n",
+            "stream": False,
+        }
+
+    def test_keeps_original_when_managed_tag_verification_fails(self):
+        mock_resp = MagicMock(status_code=200)
+        mock_client = MagicMock()
+        mock_client.post.return_value = mock_resp
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=mock_client)
+        mock_ctx.__exit__ = MagicMock(return_value=False)
+
+        with patch("agent.model_metadata.detect_local_server_type", return_value="ollama"), \
+             patch("agent.model_metadata.query_ollama_num_ctx", side_effect=[32768, 32768]):
+            import httpx
+            with patch.object(httpx, "Client", return_value=mock_ctx):
+                model, ctx, managed = ensure_ollama_compatible_model(
+                    "tiny-model", "http://localhost:11434", minimum_context=65536
+                )
+
+        assert model == "tiny-model"
+        assert ctx == 32768
+        assert managed is False

@@ -40,7 +40,7 @@ class TestFormatSessionInfo:
                                   {"provider": "openrouter", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "openrouter" in info
+        assert "Openrouter" in info
 
     def test_config_context_length(self, runner, tmp_path):
         p1, p2, p3 = _patch_info(tmp_path, "model:\n  default: test-model\n  context_length: 32768\n",
@@ -48,7 +48,7 @@ class TestFormatSessionInfo:
                                   {"provider": "custom", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "32K" in info
+        assert "32768" in info
         assert "config" in info
 
     def test_default_fallback_hint(self, runner, tmp_path):
@@ -57,7 +57,7 @@ class TestFormatSessionInfo:
                                   {"provider": "", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "256K" in info
+        assert "256000" in info
         assert "model.context_length" in info
 
     def test_local_endpoint_shown(self, runner, tmp_path):
@@ -68,16 +68,70 @@ class TestFormatSessionInfo:
             {"provider": "custom", "base_url": "http://localhost:11434/v1", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
+        assert "Ollama" in info
         assert "localhost:11434" in info
-        assert "8K" in info
+        assert "8192" in info
 
-    def test_cloud_endpoint_hidden(self, runner, tmp_path):
+    def test_profile_status_header_includes_runtime_sections(self, runner, tmp_path):
+        p1, p2, p3 = _patch_info(
+            tmp_path,
+            "model:\n  default: gpt-oss:20b\n  provider: custom\n  base_url: http://127.0.0.1:11434/v1\n  context_length: 131072\nagent:\n  reasoning_effort: low\n",
+            "gpt-oss:20b",
+            {"provider": "custom", "base_url": "http://127.0.0.1:11434/v1", "api_key": ""})
+        with p1, p2, p3:
+            info = runner._format_session_info(include_header=True, profile_name="default", gateway_name="telegram")
+        assert "**Hermes Runtime Status**" in info
+        assert "**Hermes Profile:**" in info
+        assert "Default" in info
+        assert "**Provider:**" in info
+        assert "Ollama" in info
+        assert "**Active Model:**" in info
+        assert "GPT-OSS 20B" in info
+        assert "`gpt-oss:20b`" in info
+        assert "**Reasoning:**" in info
+        assert "Low" in info
+        assert "**Context:**" in info
+        assert "131072" in info
+        assert "**Endpoint:**" in info
+        assert "http://127.0.0.1:11434/v1" in info
+        assert "**Gateway:**" in info
+        assert "Telegram" in info
+
+    def test_profile_status_honors_session_model_override(self, runner, tmp_path):
+        session_key = "agent:main:telegram:dm:c1"
+        runner._session_model_overrides = {
+            session_key: {
+                "model": "ariel:latest",
+                "provider": "custom",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "api_key": "ollama",
+                "api_mode": "chat_completions",
+            }
+        }
+        runner._session_reasoning_overrides = {
+            session_key: {"effort": "minimal"}
+        }
+
+        p1, p2, p3 = _patch_info(
+            tmp_path,
+            "model:\n  default: gpt-oss:20b\n  provider: custom\n  base_url: http://127.0.0.1:11434/v1\n  context_length: 131072\nagent:\n  reasoning_effort: low\n",
+            "gpt-oss:20b",
+            {"provider": "custom", "base_url": "http://127.0.0.1:11434/v1", "api_key": "ollama"})
+        with p1, p2, p3:
+            info = runner._format_session_info(session_key=session_key)
+
+        assert "ariel:latest" in info
+        assert "GPT-OSS 20B" not in info
+        assert "Minimal" in info
+
+    def test_cloud_endpoint_shown(self, runner, tmp_path):
         p1, p2, p3 = _patch_info(tmp_path, "model:\n  default: test-model\n  provider: openrouter\n",
                                   "test-model",
                                   {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "api_key": "k"})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "Endpoint" not in info
+        assert "Endpoint" in info
+        assert "https://openrouter.ai/api/v1" in info
 
     def test_million_context_format(self, runner, tmp_path):
         p1, p2, p3 = _patch_info(tmp_path, "model:\n  default: test-model\n  context_length: 1000000\n",
@@ -85,7 +139,7 @@ class TestFormatSessionInfo:
                                   {"provider": "", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "1.0M" in info
+        assert "1000000" in info
 
     def test_missing_config(self, runner, tmp_path):
         """No config.yaml should not crash."""
@@ -105,5 +159,5 @@ class TestFormatSessionInfo:
              patch("gateway.run._resolve_gateway_model", return_value="test-model"), \
              patch("gateway.run._resolve_runtime_agent_kwargs", side_effect=RuntimeError("no creds")):
             info = runner._format_session_info()
-        assert "4K" in info
+        assert "4096" in info
         assert "config" in info

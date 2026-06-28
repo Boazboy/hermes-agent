@@ -97,5 +97,9 @@ def test_profile_command_reports_custom_root_profile(monkeypatch, tmp_path, caps
     cli_obj._handle_profile_command()
 
     out = capsys.readouterr().out
-    assert "Profile: coder" in out
-    assert f"Home:    {profile_home}" in out
+    assert "Hermes Runtime Status" in out
+    assert "Hermes Profile:" in out
+    assert "  Coder" in out
+    assert "Active Model:" in out
+    assert "Home:" in out
+    assert f"  {profile_home}" in out
